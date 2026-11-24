@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import * as db from "../src/db.ts";
 import { MyfitError } from "../src/myfit/errors.ts";
 import { endOfDayJst, externalKey, mergeItems, toSyncItems } from "../src/myfit/sync.ts";
-import { processManualSync, runSync, unlock, LOCK_KEY, RUNNING_KEY, RUNNING_TTL_MS } from "../src/sync.ts";
+import { runSync, unlock, LOCK_KEY, RUNNING_KEY, RUNNING_TTL_MS } from "../src/sync.ts";
 import { fakeD1 } from "./helpers.ts";
 
 const jst = (y: number, mo: number, d: number, h = 0, mi = 0) => Date.UTC(y, mo - 1, d, h - 9, mi);
@@ -240,43 +240,5 @@ describe("runSync の多重実行防止", () => {
     expect(await db.getState(d1, RUNNING_KEY)).toBeNull();
     await runSync(env(), async () => { throw new Error("boom"); }, NOW);
     expect(await db.getState(d1, RUNNING_KEY)).toBeNull();
-  });
-});
-
-describe("processManualSync", () => {
-  const mk = () => {
-    const acks: number[] = [];
-    return { acks, msg: { body: { type: "manual_sync" as const, interactionToken: "tok" }, ack: () => void acks.push(1) } };
-  };
-
-  it("結果で元の応答を差し替え、ack する", async () => {
-    const { msg, acks } = mk();
-    const edits: [string, string][] = [];
-    await processManualSync(msg, async () => ({ ok: true, complete: true, counts: { total: 5, added: 1, updated: 2, completed: 3 } }), async (t, c) => void edits.push([t, c]));
-    expect(edits).toEqual([["tok", "✅ myFIT の未提出: 5件(新規 1件 / 更新 2件 / 提出済み 3件)"]]);
-    expect(acks).toHaveLength(1);
-  });
-
-  it("complete=false なら提出済みの判定を行わなかった旨を添える", async () => {
-    const { msg } = mk();
-    const edits: string[] = [];
-    await processManualSync(msg, async () => ({ ok: true, complete: false, counts: { total: 1, added: 0, updated: 0, completed: 0 } }), async (_t, c) => void edits.push(c));
-    expect(edits).toEqual(["✅ myFIT の未提出: 1件(新規 0件 / 更新 0件 / 提出済み 0件)\n※一部の授業を読み込めなかったため、提出済みの判定は行っていません"]);
-  });
-
-  it("失敗結果は describeFailure の文言で返す", async () => {
-    const { msg } = mk();
-    const edits: string[] = [];
-    await processManualSync(msg, async () => ({ ok: false, code: "busy" }), async (_t, c) => void edits.push(c));
-    expect(edits).toEqual(["❌ 別の取り込みが実行中です。少し待ってから試してください。"]);
-  });
-
-  it("run が例外でも、edit が失敗しても ack する", async () => {
-    const a = mk();
-    await processManualSync(a.msg, async () => { throw new Error("boom"); }, async () => {});
-    expect(a.acks).toHaveLength(1);
-    const b = mk();
-    await processManualSync(b.msg, async () => ({ ok: false, code: "timeout" }), async () => { throw new Error("edit"); });
-    expect(b.acks).toHaveLength(1);
   });
 });

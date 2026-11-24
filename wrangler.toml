@@ -12,7 +12,7 @@ compatibility_flags = ["nodejs_compat"]
 crons = ["30 20 * * *", "0 21 * * *"]
 
 # 個人を特定できる値はリポジトリに置かず、シークレットで登録する(README の「セットアップ」参照)
-#   DISCORD_OWNER_ID   自分の Discord ユーザー ID。myFIT の取り込み先、エラー通知の宛先、/kadai sync を使える人
+#   DISCORD_OWNER_ID   自分の Discord ユーザー ID。myFIT の取り込み先、エラー通知の宛先、/kadai list・due の unlock を使える人
 #   DISCORD_CHANNEL_ID 締切の通知・取り込み失敗のお知らせを送るチャンネルの ID(メンション付きで投稿)。未登録なら DM で送る
 
 # Browser Rendering(myFIT のログインに使うヘッドレスブラウザ)
@@ -25,7 +25,7 @@ binding = "DB"
 database_name = "kadai-db"
 migrations_dir = "migrations"
 
-# /kadai sync はログインが fetch の waitUntil(応答後約 30 秒で打ち切り)に収まらないため、Queue のコンシューマで実行する
+# /kadai list・due の取り込みはログインが fetch の waitUntil(応答後約 30 秒で打ち切り)に収まらないため、Queue のコンシューマで実行する
 # 事前に `npx wrangler queues create kadai-sync` が必要
 [[queues.producers]]
 binding = "SYNC_QUEUE"

@@ -21,6 +21,12 @@ if (!DISCORD_TOKEN || !DISCORD_APPLICATION_ID || !GUILD_ID) {
 const STRING = 3;
 const INTEGER = 4;
 const BOOLEAN = 5;
+const unlockOption = {
+  type: BOOLEAN,
+  name: "unlock",
+  description: "myFIT 取り込みの停止を解除してから取り込みます(持ち主のみ)",
+  required: false,
+};
 const command = {
   name: "kadai",
   description: "課題の締切管理",
@@ -40,8 +46,8 @@ const command = {
         { type: STRING, name: "course", description: "科目名(任意)", required: false },
       ],
     },
-    { type: 1, name: "list", description: "未完了の課題を myFIT から取得して締切順に表示します" },
-    { type: 1, name: "due", description: "締切3日以内の課題を myFIT から取得して表示します" },
+    { type: 1, name: "list", description: "未完了の課題を myFIT から取得して締切順に表示します", options: [unlockOption] },
+    { type: 1, name: "due", description: "締切3日以内の課題を myFIT から取得して表示します", options: [unlockOption] },
     {
       type: 1,
       name: "done",
@@ -54,20 +60,6 @@ const command = {
       description: "課題を削除します",
       options: [{ type: INTEGER, name: "id", description: "課題ID", required: true }],
     },
-    {
-      type: 1,
-      name: "sync",
-      description: "myFIT から課題・テストを今すぐ取り込みます(持ち主のみ)",
-      options: [
-        {
-          type: BOOLEAN,
-          name: "unlock",
-          description: "パスワード誤りによる自動取り込みの停止を解除します(取り込みは行いません)",
-          required: false,
-        },
-      ],
-    },
-    { type: 1, name: "notify", description: "定期通知と同じ内容を今すぐ通知先に送ります(テスト用)" },
   ],
 };
 

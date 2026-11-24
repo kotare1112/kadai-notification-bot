@@ -5,7 +5,7 @@ import { CRON_REMIND, CRON_SYNC } from "./cron.ts";
 import { editOriginalResponse, notifier, truncateReply } from "./discord.ts";
 import { scrapeMyfit } from "./myfit/scrape.ts";
 import { buildMessage, selectDue } from "./reminder.ts";
-import { describeFailure, LAST_RESULT_KEY, LOCK_KEY, ownerId, processManualSync, runSync, unlock, type ListKind, type ManualSyncMessage } from "./sync.ts";
+import { describeFailure, LAST_RESULT_KEY, LOCK_KEY, ownerId, UNLOCKED_NOTE, processManualSync, runSync, unlock, type ListKind, type ManualSyncMessage } from "./sync.ts";
 
 export interface Env {
   DB: D1Database;
@@ -46,7 +46,7 @@ const reply = (content: string) => json({ type: 4, data: { content: truncateRepl
 const replyPrivate = (content: string) => json({ type: 4, data: { content, flags: EPHEMERAL } });
 const deferReply = () => json({ type: 5 });
 
-async function handleInteraction(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+async function handleInteraction(req: Request, env: Env): Promise<Response> {
   const signature = req.headers.get("X-Signature-Ed25519");
   const timestamp = req.headers.get("X-Signature-Timestamp");
   const body = await req.text();
@@ -69,39 +69,11 @@ async function handleInteraction(req: Request, env: Env, ctx: ExecutionContext):
       return reply(await cmd.add(env.DB, userId, o, now));
     case "list":
     case "due":
-      return listOrDue(sub.name, env, userId, it.token, now);
+      return listOrDue(sub.name, env, userId, it.token, now, o.unlock === true);
     case "done":
       return reply(await cmd.done(env.DB, userId, o));
     case "delete":
       return reply(await cmd.del(env.DB, userId, o));
-    case "notify":
-      // 送信は 3 秒を超え得るので遅延応答し、完了後に本文を差し替える
-      ctx.waitUntil(
-        (async () => {
-          const send = notifier(env.DISCORD_TOKEN, env.DISCORD_CHANNEL_ID);
-          const msg = await cmd.notify(env.DB, userId, now, (c) => send(userId, c));
-          await editOriginalResponse(env.DISCORD_APPLICATION_ID, it.token, msg);
-        })().catch((e) => console.error("notify failed", e)),
-      );
-      return deferReply();
-    case "sync": {
-      if (userId !== ownerId(env)) return replyPrivate("❌ このコマンドは Bot の持ち主だけが使えます");
-      if (o.unlock === true) {
-        await unlock(env.DB);
-        return reply("🔓 停止を解除しました。パスワードを登録し直したことを確認して、もう一度 `/kadai sync` を実行してください");
-      }
-      // 事前チェック: ロック中・未設定ならキューに積まず即エラーを返す
-      if (!ownerId(env) || !env.MYFIT_ID || !env.MYFIT_PASSWORD) return reply(`❌ ${describeFailure("not_configured")}`);
-      if ((await db.getState(env.DB, LOCK_KEY)) === "1") return reply(`❌ ${describeFailure("locked")}`);
-      // ログインは fetch の waitUntil(約 30 秒で打ち切り)に収まらないのでキューで実行し、遅延応答を後で差し替える
-      try {
-        await env.SYNC_QUEUE.send({ type: "manual_sync", interactionToken: it.token } satisfies ManualSyncMessage);
-      } catch (e) {
-        console.error("sync enqueue failed", (e as Error)?.name);
-        return reply("❌ 取り込みの受付に失敗しました。少し待ってからもう一度試してください");
-      }
-      return deferReply();
-    }
     default:
       return new Response("unknown subcommand", { status: 400 });
   }
@@ -110,16 +82,23 @@ async function handleInteraction(req: Request, env: Env, ctx: ExecutionContext):
 const render = (kind: ListKind, d1: D1Database, userId: string, now: number) =>
   kind === "list" ? cmd.list(d1, userId, now) : cmd.due(d1, userId, now);
 
-/** list / due。持ち主で取り込み可能なら myFIT から取り込んでから表示(遅延応答)、そうでなければ DB の内容を即時応答する。 */
-async function listOrDue(kind: ListKind, env: Env, userId: string, token: string, now: number): Promise<Response> {
-  const body = () => render(kind, env.DB, userId, now);
-  const configured = userId === ownerId(env) && !!env.MYFIT_ID && !!env.MYFIT_PASSWORD;
+/**
+ * list / due。持ち主で取り込み可能なら myFIT から取り込んでから表示(遅延応答)、そうでなければ DB の内容を即時応答する。
+ * unlock:true は持ち主だけ。停止を解除してから、10 分以内の省略をせず必ず取り込む。
+ */
+export async function listOrDue(kind: ListKind, env: Env, userId: string, token: string, now: number, unlockRequested: boolean): Promise<Response> {
+  const isOwner = userId === ownerId(env);
+  if (unlockRequested && !isOwner) return replyPrivate("❌ 停止の解除は Bot の持ち主だけが使えます");
+  if (unlockRequested) await unlock(env.DB);
+  const head = unlockRequested ? `${UNLOCKED_NOTE}\n\n` : "";
+  const body = async () => `${head}${await render(kind, env.DB, userId, now)}`;
+  const configured = isOwner && !!env.MYFIT_ID && !!env.MYFIT_PASSWORD;
   if (!configured) return reply(await body());
   if ((await db.getState(env.DB, LOCK_KEY)) === "1") {
-    return reply(`⚠️ myFIT の自動取り込みが停止中のため、保存済みのデータを表示しています(\`/kadai sync unlock:true\` で解除)\n\n${await body()}`);
+    return reply(`⚠️ myFIT の自動取り込みが停止中のため、保存済みのデータを表示しています(\`/kadai list unlock:true\` で解除)\n\n${await body()}`);
   }
   try {
-    await env.SYNC_QUEUE.send({ type: "manual_sync", interactionToken: token, then: kind, userId } satisfies ManualSyncMessage);
+    await env.SYNC_QUEUE.send({ type: "manual_sync", interactionToken: token, then: kind, userId, unlocked: unlockRequested } satisfies ManualSyncMessage);
   } catch (e) {
     console.error("sync enqueue failed", (e as Error)?.name);
     return reply(`⚠️ myFIT の取り込みを受け付けられなかったため、保存済みのデータを表示しています\n\n${await body()}`);
@@ -156,9 +135,9 @@ async function syncMyfit(env: Env, now: number): Promise<void> {
 }
 
 export default {
-  async fetch(req, env, ctx): Promise<Response> {
+  async fetch(req, env): Promise<Response> {
     if (req.method !== "POST") return new Response("kadai-notification-bot", { status: 200 });
-    return handleInteraction(req, env, ctx);
+    return handleInteraction(req, env);
   },
   async queue(batch, env): Promise<void> {
     for (const msg of batch.messages) {

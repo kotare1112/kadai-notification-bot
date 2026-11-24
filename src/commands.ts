@@ -43,21 +43,3 @@ export async function del(d1: D1Database, userId: string, o: Options): Promise<s
   const id = Number(o.id);
   return (await db.remove(d1, userId, id)) ? `🗑️ ID ${id} を削除しました` : `❌ ID ${id} の課題が見つかりません`;
 }
-
-/** notify: 送信(DM またはチャンネル)は send で注入(遅延応答の後に実行される)。 */
-export async function notify(
-  d1: D1Database,
-  userId: string,
-  now: number,
-  send: (content: string) => Promise<void>,
-): Promise<string> {
-  const items = selectDue(await db.listPending(d1, userId), now);
-  if (items.length === 0) return "通知する課題はありません";
-  try {
-    await send(buildMessage(items, now));
-  } catch (e) {
-    console.error("notify failed", e);
-    return "❌ 通知を送れませんでした。DM の受信設定、または通知先チャンネルで Bot がメッセージを送れるかを確認してください";
-  }
-  return "📨 通知を送信しました";
-}

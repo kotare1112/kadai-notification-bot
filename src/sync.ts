@@ -68,16 +68,19 @@ export async function runSync(env: SyncEnv, scrape: Scraper, now: number): Promi
 export interface ManualSyncMessage {
   type: "manual_sync";
   interactionToken: string;
-  /** 取り込み後に本文として表示するもの。無ければ従来どおり取り込み結果だけを返す */
-  then?: ListKind;
-  /** then があるときの表示対象ユーザー */
-  userId?: string;
-  unlock?: never;
+  /** 取り込み後に本文として表示するもの */
+  then: ListKind;
+  /** 表示対象ユーザー */
+  userId: string;
+  /** 停止を解除して実行した場合。10 分以内の省略をせず必ず取り込み、先頭に解除した旨を付ける */
+  unlocked?: boolean;
 }
 
 export type ListKind = "list" | "due";
 
 // この時間内に完全な取り込みに成功していれば、list/due ではブラウザを起動しない(ブラウザの無料枠を節約)
+export const UNLOCKED_NOTE = "🔓 停止を解除しました";
+
 export const FRESH_MS = 10 * 60 * 1000;
 
 /** list/due 用の依存。テストで差し替えられるよう外から渡す */
@@ -102,10 +105,6 @@ export function freshAge(raw: string | null, now: number): number | null {
   }
 }
 
-export function syncResultText(r: SyncOutcome): string {
-  return r.ok ? `✅ ${describeSuccess(r.counts, r.complete)}` : `❌ ${describeFailure(r.code)}`;
-}
-
 /**
  * キューの 1 メッセージを処理する。結果で元の応答を差し替え、必ず ack する(自動再試行でログインし直さないため)。
  */
@@ -113,11 +112,11 @@ export async function processManualSync(
   msg: { body: ManualSyncMessage; ack(): void },
   run: () => Promise<SyncOutcome>,
   edit: (token: string, content: string) => Promise<unknown>,
-  list?: ListDeps,
+  list: ListDeps,
 ): Promise<void> {
   try {
-    const { then, userId } = msg.body;
-    const text = then && userId && list ? await listReply(then, userId, run, list) : syncResultText(await run());
+    const { then, userId, unlocked } = msg.body;
+    const text = await listReply(then, userId, run, list, unlocked === true);
     try {
       await edit(msg.body.interactionToken, truncateReply(text));
     } catch (e) {
@@ -130,12 +129,13 @@ export async function processManualSync(
   }
 }
 
-/** list/due 用の応答。直近の取り込みが新しければ省略し、失敗しても保存済みデータを表示する。 */
-async function listReply(kind: ListKind, userId: string, run: () => Promise<SyncOutcome>, deps: ListDeps): Promise<string> {
-  const age = freshAge(await deps.lastResult(), deps.now());
+/** list/due 用の応答。直近の取り込みが新しければ省略し(解除直後は省略しない)、失敗しても保存済みデータを表示する。 */
+async function listReply(kind: ListKind, userId: string, run: () => Promise<SyncOutcome>, deps: ListDeps, unlocked: boolean): Promise<string> {
+  const prefix = unlocked ? `${UNLOCKED_NOTE}\n\n` : "";
+  const age = unlocked ? null : freshAge(await deps.lastResult(), deps.now());
   if (age !== null) {
     const minutes = Math.max(1, Math.floor(age / 60_000));
-    return `(${minutes}分前に取得したデータ)\n\n${await deps.render(kind, userId)}`;
+    return `${prefix}(${minutes}分前に取得したデータ)\n\n${await deps.render(kind, userId)}`;
   }
   const r = await run();
   const head = r.ok
@@ -143,7 +143,7 @@ async function listReply(kind: ListKind, userId: string, run: () => Promise<Sync
         r.complete ? "" : "\n※一部の授業を読み込めなかったため、提出済みの判定は行っていません"
       }`
     : `⚠️ myFIT から取得できなかったため、保存済みのデータを表示しています: ${describeFailure(r.code)}`;
-  return `${head}\n\n${await deps.render(kind, userId)}`;
+  return `${prefix}${head}\n\n${await deps.render(kind, userId)}`;
 }
 
 export async function unlock(d1: D1Database): Promise<void> {
@@ -151,20 +151,20 @@ export async function unlock(d1: D1Database): Promise<void> {
 }
 
 const REREGISTER =
-  "`npx wrangler secret put MYFIT_PASSWORD` でパスワードを登録し直してから、`/kadai sync unlock:true` で停止を解除してください。";
+  "`npx wrangler secret put MYFIT_PASSWORD` でパスワードを登録し直してから、`/kadai list unlock:true` で停止を解除してください。";
 
 export function describeFailure(code: SyncFailure): string {
   switch (code) {
     case "bad_password":
       return `myFIT のパスワードが違うため自動取り込みを停止しました(アカウントのロックを避けるため再試行しません)。${REREGISTER}`;
     case "locked":
-      return `前回のログイン失敗のため myFIT の自動取り込みを停止中です。原因を確認してから \`/kadai sync unlock:true\` で解除してください(パスワード誤りだった場合は先に \`npx wrangler secret put MYFIT_PASSWORD\` で登録し直してください)。`;
+      return `前回のログイン失敗のため myFIT の自動取り込みを停止中です。原因を確認してから \`/kadai list unlock:true\` で解除してください(パスワード誤りだった場合は先に \`npx wrangler secret put MYFIT_PASSWORD\` で登録し直してください)。`;
     case "mfa_required":
-      return "Microsoft が追加の本人確認を要求したためログインできず、自動取り込みを停止しました。ブラウザで一度サインインして状況を確認してから `/kadai sync unlock:true` で解除してください。";
+      return "Microsoft が追加の本人確認を要求したためログインできず、自動取り込みを停止しました。ブラウザで一度サインインして状況を確認してから `/kadai list unlock:true` で解除してください。";
     case "blocked":
-      return "Microsoft にサインインをブロックされたため、自動取り込みを停止しました。ブラウザで Microsoft アカウントの状態を確認してから `/kadai sync unlock:true` で解除してください。";
+      return "Microsoft にサインインをブロックされたため、自動取り込みを停止しました。ブラウザで Microsoft アカウントの状態を確認してから `/kadai list unlock:true` で解除してください。";
     case "timeout":
-      return "myFIT へのログインまたは画面の読み込みがタイムアウトしました。時間をおいて `/kadai sync` を試してください。";
+      return "myFIT へのログインまたは画面の読み込みがタイムアウトしました。時間をおいて `/kadai list` を試してください。";
     case "layout_changed":
       return "myFIT の画面構成が変わった可能性があります。課題・テストの一覧を取得できませんでした。スクレイパーの修正が必要かもしれません。";
     case "not_configured":
@@ -174,9 +174,4 @@ export function describeFailure(code: SyncFailure): string {
     default:
       return "myFIT の取り込み中に予期しないエラーが発生しました。";
   }
-}
-
-export function describeSuccess(c: SyncCounts, complete = true): string {
-  const base = `myFIT の未提出: ${c.total}件(新規 ${c.added}件 / 更新 ${c.updated}件 / 提出済み ${c.completed}件)`;
-  return complete ? base : `${base}\n※一部の授業を読み込めなかったため、提出済みの判定は行っていません`;
 }

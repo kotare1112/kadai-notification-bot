@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import * as cmd from "../src/commands.ts";
 import * as db from "../src/db.ts";
+import { listOrDue, type Env } from "../src/index.ts";
 import { truncateReply } from "../src/discord.ts";
-import { FRESH_MS, LAST_RESULT_KEY, processManualSync, type ListDeps, type ManualSyncMessage, type SyncOutcome } from "../src/sync.ts";
+import { FRESH_MS, LAST_RESULT_KEY, LOCK_KEY, processManualSync, type ListDeps, type ManualSyncMessage, type SyncOutcome } from "../src/sync.ts";
 import { fakeD1 } from "./helpers.ts";
 
 const jst = (y: number, mo: number, d: number, h = 0, mi = 0) => Date.UTC(y, mo - 1, d, h - 9, mi);
@@ -17,11 +18,11 @@ beforeEach(async () => {
   await db.add(d1, "u2", "他人の課題", jst(2026, 11, 12, 17), null, NOW);
 });
 
-const mk = (then?: ManualSyncMessage["then"]) => {
+const mk = (then: ManualSyncMessage["then"], unlocked?: boolean) => {
   const acks: number[] = [];
   return {
     acks,
-    msg: { body: { type: "manual_sync" as const, interactionToken: "tok", then, userId: "u1" }, ack: () => void acks.push(1) },
+    msg: { body: { type: "manual_sync" as const, interactionToken: "tok", then, userId: "u1", unlocked }, ack: () => void acks.push(1) },
   };
 };
 const deps = (last: string | null): ListDeps => ({
@@ -111,13 +112,27 @@ describe("processManualSync then=list/due", () => {
     expect(b.acks).toHaveLength(1);
   });
 
-  it("then が無ければ従来どおり(鮮度に関係なく取り込み、結果だけ返す)", async () => {
-    const { msg } = mk(undefined);
+  it("unlocked なら10分以内の取り込みがあっても省略せず取り込み、先頭に解除の注記を付ける", async () => {
+    const { msg } = mk("list", true);
     const { run, calls } = okRun();
     const edits: string[] = [];
     await processManualSync(msg, run, async (_t, c) => void edits.push(c), deps(result({})));
     expect(calls()).toBe(1);
-    expect(edits).toEqual(["✅ myFIT の未提出: 2件(新規 1件 / 更新 2件 / 提出済み 3件)"]);
+    expect(edits[0].startsWith("🔓 停止を解除しました\n\n🔄 myFIT から最新の情報を取得しました")).toBe(true);
+  });
+
+  it("unlocked で取り込みに失敗しても先頭に解除の注記を付ける", async () => {
+    const { msg } = mk("due", true);
+    const edits: string[] = [];
+    await processManualSync(msg, async () => ({ ok: false, code: "timeout" }), async (_t, c) => void edits.push(c), deps(null));
+    expect(edits[0].startsWith("🔓 停止を解除しました\n\n⚠️ myFIT から取得できなかった")).toBe(true);
+  });
+
+  it("unlocked でなければ解除の注記は付かない", async () => {
+    const { msg } = mk("list");
+    const edits: string[] = [];
+    await processManualSync(msg, okRun().run, async (_t, c) => void edits.push(c), deps(null));
+    expect(edits[0]).not.toContain("🔓");
   });
 
   it("DB の last_result をそのまま渡しても鮮度判定できる", async () => {
@@ -144,10 +159,60 @@ describe("truncateReply", () => {
     expect(t.length).toBeLessThanOrEqual(1990);
     expect(t).not.toMatch(/[\ud800-\udbff]…/);
   });
-  it("sync の応答にも適用される", async () => {
-    const { msg } = mk(undefined);
+  it("取り込み後の応答にも適用される", async () => {
+    await db.add(d1, "u1", "あ".repeat(3000), jst(2026, 11, 12, 17), null, NOW);
+    const { msg } = mk("list");
     const edits: string[] = [];
-    await processManualSync(msg, async () => ({ ok: false, code: "busy" }), async (_t, c) => void edits.push(c));
+    await processManualSync(msg, okRun().run, async (_t, c) => void edits.push(c), deps(null));
     expect(edits[0].length).toBeLessThanOrEqual(1990);
+  });
+});
+
+describe("listOrDue の unlock", () => {
+  const setup = () => {
+    const sent: unknown[] = [];
+    const env = {
+      DB: d1,
+      DISCORD_OWNER_ID: "u1",
+      MYFIT_ID: "id",
+      MYFIT_PASSWORD: "pw",
+      SYNC_QUEUE: { send: async (m: unknown) => void sent.push(m) },
+    } as unknown as Env;
+    return { env, sent };
+  };
+  const body = async (r: Response) => (await r.json()) as { type: number; data?: { content: string; flags?: number } };
+
+  it("持ち主以外は拒否し、ロックも解除しない", async () => {
+    const { env, sent } = setup();
+    await db.setState(d1, LOCK_KEY, "1");
+    const r = await body(await listOrDue("list", env, "u2", "tok", NOW, true));
+    expect(r.data?.content).toBe("❌ 停止の解除は Bot の持ち主だけが使えます");
+    expect(r.data?.flags).toBe(64);
+    expect(await db.getState(d1, LOCK_KEY)).toBe("1");
+    expect(sent).toHaveLength(0);
+  });
+
+  it("持ち主ならロックを解除し、unlocked 付きでキューに積んで遅延応答", async () => {
+    const { env, sent } = setup();
+    await db.setState(d1, LOCK_KEY, "1");
+    const r = await body(await listOrDue("due", env, "u1", "tok", NOW, true));
+    expect(r.type).toBe(5);
+    expect(await db.getState(d1, LOCK_KEY)).toBeNull();
+    expect(sent).toEqual([{ type: "manual_sync", interactionToken: "tok", then: "due", userId: "u1", unlocked: true }]);
+  });
+
+  it("未設定で即時応答になる場合も先頭に解除の注記が付く", async () => {
+    const { env } = setup();
+    env.MYFIT_PASSWORD = undefined;
+    const r = await body(await listOrDue("list", env, "u1", "tok", NOW, true));
+    expect(r.data?.content.startsWith("🔓 停止を解除しました\n\n")).toBe(true);
+  });
+
+  it("unlock なしでロック中なら従来どおり注記付きで即時応答", async () => {
+    const { env, sent } = setup();
+    await db.setState(d1, LOCK_KEY, "1");
+    const r = await body(await listOrDue("list", env, "u1", "tok", NOW, false));
+    expect(r.data?.content).toContain("`/kadai list unlock:true` で解除");
+    expect(sent).toHaveLength(0);
   });
 });
