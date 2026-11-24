@@ -28,6 +28,12 @@ export async function list(d1: D1Database, userId: string, now: number): Promise
     .join("\n");
 }
 
+/** due: 自分の未完了のうち締切3日以内のもの。形式は定期通知と同じ。 */
+export async function due(d1: D1Database, userId: string, now: number): Promise<string> {
+  const items = selectDue(await db.listPending(d1, userId), now);
+  return items.length === 0 ? "締切3日以内の課題はありません 🎉" : buildMessage(items, now);
+}
+
 export async function done(d1: D1Database, userId: string, o: Options): Promise<string> {
   const id = Number(o.id);
   return (await db.markDone(d1, userId, id)) ? `✅ ID ${id} を完了にしました` : `❌ ID ${id} の課題が見つかりません`;

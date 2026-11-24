@@ -2,10 +2,10 @@ import { verifyKey } from "discord-interactions";
 import * as cmd from "./commands.ts";
 import * as db from "./db.ts";
 import { CRON_REMIND, CRON_SYNC } from "./cron.ts";
-import { editOriginalResponse, notifier } from "./discord.ts";
+import { editOriginalResponse, notifier, truncateReply } from "./discord.ts";
 import { scrapeMyfit } from "./myfit/scrape.ts";
 import { buildMessage, selectDue } from "./reminder.ts";
-import { describeFailure, LOCK_KEY, ownerId, processManualSync, runSync, unlock, type ManualSyncMessage } from "./sync.ts";
+import { describeFailure, LAST_RESULT_KEY, LOCK_KEY, ownerId, processManualSync, runSync, unlock, type ListKind, type ManualSyncMessage } from "./sync.ts";
 
 export interface Env {
   DB: D1Database;
@@ -42,7 +42,7 @@ interface Interaction {
 const EPHEMERAL = 64;
 const json = (body: unknown) =>
   new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
-const reply = (content: string) => json({ type: 4, data: { content } });
+const reply = (content: string) => json({ type: 4, data: { content: truncateReply(content) } });
 const replyPrivate = (content: string) => json({ type: 4, data: { content, flags: EPHEMERAL } });
 const deferReply = () => json({ type: 5 });
 
@@ -68,7 +68,8 @@ async function handleInteraction(req: Request, env: Env, ctx: ExecutionContext):
     case "add":
       return reply(await cmd.add(env.DB, userId, o, now));
     case "list":
-      return reply(await cmd.list(env.DB, userId, now));
+    case "due":
+      return listOrDue(sub.name, env, userId, it.token, now);
     case "done":
       return reply(await cmd.done(env.DB, userId, o));
     case "delete":
@@ -104,6 +105,26 @@ async function handleInteraction(req: Request, env: Env, ctx: ExecutionContext):
     default:
       return new Response("unknown subcommand", { status: 400 });
   }
+}
+
+const render = (kind: ListKind, d1: D1Database, userId: string, now: number) =>
+  kind === "list" ? cmd.list(d1, userId, now) : cmd.due(d1, userId, now);
+
+/** list / due。持ち主で取り込み可能なら myFIT から取り込んでから表示(遅延応答)、そうでなければ DB の内容を即時応答する。 */
+async function listOrDue(kind: ListKind, env: Env, userId: string, token: string, now: number): Promise<Response> {
+  const body = () => render(kind, env.DB, userId, now);
+  const configured = userId === ownerId(env) && !!env.MYFIT_ID && !!env.MYFIT_PASSWORD;
+  if (!configured) return reply(await body());
+  if ((await db.getState(env.DB, LOCK_KEY)) === "1") {
+    return reply(`⚠️ myFIT の自動取り込みが停止中のため、保存済みのデータを表示しています(\`/kadai sync unlock:true\` で解除)\n\n${await body()}`);
+  }
+  try {
+    await env.SYNC_QUEUE.send({ type: "manual_sync", interactionToken: token, then: kind, userId } satisfies ManualSyncMessage);
+  } catch (e) {
+    console.error("sync enqueue failed", (e as Error)?.name);
+    return reply(`⚠️ myFIT の取り込みを受け付けられなかったため、保存済みのデータを表示しています\n\n${await body()}`);
+  }
+  return deferReply();
 }
 
 async function sendReminders(env: Env, now: number): Promise<void> {
@@ -145,6 +166,11 @@ export default {
         msg,
         () => runSync(env, (cred) => scrapeMyfit(env.BROWSER, cred), Date.now()),
         (token, content) => editOriginalResponse(env.DISCORD_APPLICATION_ID, token, content),
+        {
+          now: Date.now,
+          lastResult: () => db.getState(env.DB, LAST_RESULT_KEY),
+          render: (kind, userId) => render(kind, env.DB, userId, Date.now()),
+        },
       );
     }
   },

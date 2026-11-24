@@ -3,6 +3,7 @@
 import * as db from "./db.ts";
 import { MyfitError, type MyfitCredentials, type MyfitErrorCode } from "./myfit/errors.ts";
 import type { RawItem } from "./myfit/extract.ts";
+import { truncateReply } from "./discord.ts";
 import { toSyncItems, type SyncCounts } from "./myfit/sync.ts";
 
 export const LOCK_KEY = "myfit_locked";
@@ -67,7 +68,38 @@ export async function runSync(env: SyncEnv, scrape: Scraper, now: number): Promi
 export interface ManualSyncMessage {
   type: "manual_sync";
   interactionToken: string;
+  /** 取り込み後に本文として表示するもの。無ければ従来どおり取り込み結果だけを返す */
+  then?: ListKind;
+  /** then があるときの表示対象ユーザー */
+  userId?: string;
   unlock?: never;
+}
+
+export type ListKind = "list" | "due";
+
+// この時間内に完全な取り込みに成功していれば、list/due ではブラウザを起動しない(ブラウザの無料枠を節約)
+export const FRESH_MS = 10 * 60 * 1000;
+
+/** list/due 用の依存。テストで差し替えられるよう外から渡す */
+export interface ListDeps {
+  now: () => number;
+  /** sync_state の myfit_last_result の生の値 */
+  lastResult: () => Promise<string | null>;
+  /** 本文(未完了一覧 / 締切3日以内)を作る */
+  render: (kind: ListKind, userId: string) => Promise<string>;
+}
+
+/** 直近の取り込みが成功・完全で FRESH_MS 以内なら、その経過ミリ秒。そうでなければ null。 */
+export function freshAge(raw: string | null, now: number): number | null {
+  if (!raw) return null;
+  try {
+    const r = JSON.parse(raw) as { at?: unknown; ok?: unknown; complete?: unknown };
+    if (r.ok !== true || r.complete !== true || typeof r.at !== "number") return null;
+    const age = now - r.at;
+    return age >= 0 && age < FRESH_MS ? age : null;
+  } catch {
+    return null;
+  }
 }
 
 export function syncResultText(r: SyncOutcome): string {
@@ -81,11 +113,13 @@ export async function processManualSync(
   msg: { body: ManualSyncMessage; ack(): void },
   run: () => Promise<SyncOutcome>,
   edit: (token: string, content: string) => Promise<unknown>,
+  list?: ListDeps,
 ): Promise<void> {
   try {
-    const text = syncResultText(await run());
+    const { then, userId } = msg.body;
+    const text = then && userId && list ? await listReply(then, userId, run, list) : syncResultText(await run());
     try {
-      await edit(msg.body.interactionToken, text);
+      await edit(msg.body.interactionToken, truncateReply(text));
     } catch (e) {
       console.error("sync reply failed", (e as Error)?.name);
     }
@@ -94,6 +128,22 @@ export async function processManualSync(
   } finally {
     msg.ack();
   }
+}
+
+/** list/due 用の応答。直近の取り込みが新しければ省略し、失敗しても保存済みデータを表示する。 */
+async function listReply(kind: ListKind, userId: string, run: () => Promise<SyncOutcome>, deps: ListDeps): Promise<string> {
+  const age = freshAge(await deps.lastResult(), deps.now());
+  if (age !== null) {
+    const minutes = Math.max(1, Math.floor(age / 60_000));
+    return `(${minutes}分前に取得したデータ)\n\n${await deps.render(kind, userId)}`;
+  }
+  const r = await run();
+  const head = r.ok
+    ? `🔄 myFIT から最新の情報を取得しました(新規 ${r.counts.added}件 / 更新 ${r.counts.updated}件 / 提出済み ${r.counts.completed}件)${
+        r.complete ? "" : "\n※一部の授業を読み込めなかったため、提出済みの判定は行っていません"
+      }`
+    : `⚠️ myFIT から取得できなかったため、保存済みのデータを表示しています: ${describeFailure(r.code)}`;
+  return `${head}\n\n${await deps.render(kind, userId)}`;
 }
 
 export async function unlock(d1: D1Database): Promise<void> {

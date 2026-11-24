@@ -40,7 +40,8 @@ const command = {
         { type: STRING, name: "course", description: "科目名(任意)", required: false },
       ],
     },
-    { type: 1, name: "list", description: "未完了の課題を締切順に表示します" },
+    { type: 1, name: "list", description: "未完了の課題を myFIT から取得して締切順に表示します" },
+    { type: 1, name: "due", description: "締切3日以内の課題を myFIT から取得して表示します" },
     {
       type: 1,
       name: "done",
@@ -66,7 +67,7 @@ const command = {
         },
       ],
     },
-    { type: 1, name: "notify", description: "定期通知と同じ DM を今すぐ送ります(テスト用)" },
+    { type: 1, name: "notify", description: "定期通知と同じ内容を今すぐ通知先に送ります(テスト用)" },
   ],
 };
 

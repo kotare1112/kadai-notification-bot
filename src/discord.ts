@@ -42,3 +42,15 @@ export async function editOriginalResponse(appId: string, interactionToken: stri
   });
   if (!res.ok) throw new Error(`edit original failed: ${res.status} ${await res.text()}`);
 }
+
+const REPLY_LIMIT = 1990; // Discord のメッセージ上限 2000 文字に余裕を持たせる
+const OMITTED = "…(省略)";
+
+/** 応答本文を Discord の上限内に切り詰める。切ったときは末尾に「…(省略)」を付ける。 */
+export function truncateReply(text: string): string {
+  if (text.length <= REPLY_LIMIT) return text;
+  let cut = text.slice(0, REPLY_LIMIT - OMITTED.length);
+  // サロゲートペアの途中で切らない
+  if (/[\ud800-\udbff]$/.test(cut)) cut = cut.slice(0, -1);
+  return cut + OMITTED;
+}
