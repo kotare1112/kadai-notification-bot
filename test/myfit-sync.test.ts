@@ -156,6 +156,14 @@ describe("complete=false(一部の授業を読めなかった回)", () => {
     const r2 = await db.applyMyfitSync(d1, "1", toSyncItems([raw("c", "2026/11/21")]), NOW, false);
     expect(r2).toEqual({ total: 1, added: 1, updated: 0, completed: 0 });
   });
+
+  it("提出済みと表示されていた項目は提出済みにする(同じキーが未提出で載っていれば除く)", async () => {
+    await db.applyMyfitSync(d1, "1", toSyncItems([raw("a", "2026/11/13"), raw("b", "2026/11/20"), raw("c", "2026/11/21")]), NOW);
+    const keys = toSyncItems([raw("a", "2026/11/13"), raw("b", "2026/11/20")]).map((i) => i.key);
+    const r = await db.applyMyfitSync(d1, "1", toSyncItems([raw("a", "2026/11/13")]), NOW, false, keys);
+    expect(r).toEqual({ total: 1, added: 0, updated: 0, completed: 1 });
+    expect((await db.listPending(d1, "1")).map((a) => a.title).sort()).toEqual(["a", "c"]);
+  });
 });
 
 describe("runSync", () => {

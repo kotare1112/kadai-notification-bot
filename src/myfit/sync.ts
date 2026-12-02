@@ -96,8 +96,9 @@ export function toSyncItems(raw: RawItem[]): SyncItem[] {
  * existing は同一ユーザーの全行(external_key が NULL の手動分は無視される)。
  * myFIT 由来の行は、旧キー(kind|title|teacher)で保存されていても kind と title から新キーを作って照合し、キーを書き換える。
  * complete が false(一部の授業を読めなかった回)のときは、一覧に無いものを提出済みにしない。
+ * ただし submitted(読めた授業で提出済みと表示されていたキー)にあるものは、complete に関係なく提出済みにする。
  */
-export function planSync(existing: ExistingRow[], items: SyncItem[], complete = true): SyncPlan {
+export function planSync(existing: ExistingRow[], items: SyncItem[], complete = true, submitted: ReadonlySet<string> = new Set()): SyncPlan {
   type Entry = { row: ExistingRow; key: string };
   const entries: Entry[] = [];
   for (const e of existing) {
@@ -136,10 +137,11 @@ export function planSync(existing: ExistingRow[], items: SyncItem[], complete = 
       }
     }
   }
+  for (const [key, e] of byKey) {
+    // 同じキーが別の授業で未提出として載っていれば、提出済みにしない
+    if (e.source === "myfit" && !e.done && !scraped.has(key) && (complete || submitted.has(key))) plan.complete.push(e.id);
+  }
   if (complete) {
-    for (const [key, e] of byKey) {
-      if (e.source === "myfit" && !e.done && !scraped.has(key)) plan.complete.push(e.id);
-    }
     // 新キーが重なった重複行は残しても通知が二重になるだけなので、未完了なら提出済みにする
     for (const e of dups) if (e.source === "myfit" && !e.done) plan.complete.push(e.id);
   }

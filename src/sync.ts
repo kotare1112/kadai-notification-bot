@@ -25,9 +25,13 @@ export type SyncFailure = MyfitErrorCode | "locked" | "not_configured" | "busy";
 
 export type SyncOutcome = { ok: true; counts: SyncCounts; complete: boolean } | { ok: false; code: SyncFailure };
 
-/** complete は、すべての授業の一覧を読めたか。false のときは提出済みの判定をしない。 */
+/**
+ * complete は、すべての授業の一覧を読めたか。false のときは「一覧から消えた」ことによる提出済みの判定をしない。
+ * submitted は、読めた授業の一覧で提出済みと表示されていた項目のキー。complete に関係なく提出済みにする。
+ */
 export interface ScrapeResult {
   items: RawItem[];
+  submitted?: string[];
   complete: boolean;
 }
 
@@ -49,8 +53,8 @@ export async function runSync(env: SyncEnv, scrape: Scraper, now: number): Promi
   await db.setState(env.DB, RUNNING_KEY, String(now));
 
   try {
-    const { items, complete } = await scrape({ id: env.MYFIT_ID, password: env.MYFIT_PASSWORD });
-    const counts = await db.applyMyfitSync(env.DB, owner, toSyncItems(items), now, complete);
+    const { items, submitted = [], complete } = await scrape({ id: env.MYFIT_ID, password: env.MYFIT_PASSWORD });
+    const counts = await db.applyMyfitSync(env.DB, owner, toSyncItems(items), now, complete, submitted);
     await db.setState(env.DB, LAST_RESULT_KEY, JSON.stringify({ at: now, ok: true, complete, ...counts }));
     return { ok: true, counts, complete };
   } catch (e) {
@@ -140,7 +144,7 @@ async function listReply(kind: ListKind, userId: string, run: () => Promise<Sync
   const r = await run();
   const head = r.ok
     ? `🔄 myFIT から最新の情報を取得しました(新規 ${r.counts.added}件 / 更新 ${r.counts.updated}件 / 提出済み ${r.counts.completed}件)${
-        r.complete ? "" : "\n※一部の授業を読み込めなかったため、提出済みの判定は行っていません"
+        r.complete ? "" : "\n※一部の授業を読み込めなかったため、それらの授業の課題は提出済みかどうか確認できていません"
       }`
     : `⚠️ myFIT から取得できなかったため、保存済みのデータを表示しています: ${describeFailure(r.code)}`;
   return `${prefix}${head}\n\n${await deps.render(kind, userId)}`;

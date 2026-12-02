@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { Window } from "happy-dom";
 import { describe, expect, it } from "vitest";
-import { extractCourseList, extractCurrentCourse, extractDeadlineItems } from "../src/myfit/extract.ts";
+import { extractCourseList, extractCurrentCourse, extractDeadlineItems, extractSubmittedTitles } from "../src/myfit/extract.ts";
 
 function load(html: string) {
   const win = new Window();
@@ -81,6 +81,27 @@ describe("extractCourseList", () => {
   it("Function.toString で再構成しても動く(page.evaluate 用)", () => {
     const f = new Function(`return (${extractCourseList.toString()})`)() as typeof extractCourseList;
     expect(f(load(test), "テスト", "x")).toHaveLength(1);
+  });
+});
+
+describe("extractSubmittedTitles", () => {
+  const kadai = readFileSync("test/fixtures/myfit-kadai-list.html", "utf8");
+  const test = readFileSync("test/fixtures/myfit-test-list.html", "utf8");
+
+  it("未提出の列が ○ でない行(提出済み)のタイトルだけを返す", () => {
+    expect(extractSubmittedTitles(load(kadai), "課題")).toEqual(["受講確認課題：第４回"]);
+    expect(extractSubmittedTitles(load(test), "テスト")).toEqual(["復習課題：第４回"]);
+  });
+
+  it("表が無いページ・「データがありません」の行は空配列", () => {
+    const empty = kadai.replace(/<tbody[\s\S]*<\/tbody>/, '<tbody><tr><td colspan="11">データがありません。</td></tr></tbody>');
+    expect(extractSubmittedTitles(load(empty), "課題")).toEqual([]);
+    expect(extractSubmittedTitles(load("<div>none</div>"), "テスト")).toEqual([]);
+  });
+
+  it("Function.toString で再構成しても動く(page.evaluate 用)", () => {
+    const f = new Function(`return (${extractSubmittedTitles.toString()})`)() as typeof extractSubmittedTitles;
+    expect(f(load(kadai), "課題")).toHaveLength(1);
   });
 });
 

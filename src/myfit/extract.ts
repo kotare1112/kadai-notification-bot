@@ -105,6 +105,37 @@ export function extractCourseList(root: ParentNode, kind: "課題" | "テスト"
   return out;
 }
 
+// 同じ「課題提出」「テスト」一覧から、提出済み(未提出の列が ○ でない)の行のタイトルを取り出す純粋関数。
+// 一部の授業を読めなかった回でも、読めた授業の提出済みを反映するために使う。制約は extractCourseList と同じ。
+export function extractSubmittedTitles(root: ParentNode, kind: "課題" | "テスト"): string[] {
+  const out: string[] = [];
+  const ths = root.querySelectorAll("table thead th");
+  let table: Element | null = null;
+  for (let i = 0; i < ths.length && !table; i++) {
+    const t = (ths[i].textContent ?? "").replace(/[\s　]+/g, "");
+    if (t.includes("課題提出終了日時") || t.includes("テスト終了日時")) table = ths[i].closest("table");
+  }
+  if (!table) return out;
+
+  const heads = table.querySelectorAll("thead th");
+  const names: string[] = [];
+  for (let i = 0; i < heads.length; i++) names.push((heads[i].textContent ?? "").replace(/[\s　]+/g, ""));
+  const iTitle = names.indexOf(kind === "テスト" ? "テスト名" : "課題名");
+  const iUnsub = names.indexOf("未提出");
+  if (iTitle < 0 || iUnsub < 0) return out;
+
+  const container = table.closest(".ui-datatable") ?? table;
+  const rows = container.querySelectorAll("tbody tr");
+  for (let i = 0; i < rows.length; i++) {
+    const cells = rows[i].querySelectorAll("td");
+    if (cells.length <= Math.max(iTitle, iUnsub)) continue;
+    if ((cells[iUnsub].textContent ?? "").trim() === "○") continue;
+    const title = (cells[iTitle].textContent ?? "").replace(/[\s　]+/g, " ").trim();
+    if (title) out.push(title);
+  }
+  return out;
+}
+
 // 講義名(.cpTgtName 直下のテキストノードだけ。科目コードの span とボタンは除く)を返す純粋関数。取れなければ null。
 export function extractCurrentCourse(root: ParentNode): string | null {
   const nameEl = root.querySelector(".cpTgtName");

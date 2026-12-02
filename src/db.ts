@@ -59,19 +59,23 @@ export async function remove(db: D1Database, userId: string, id: number): Promis
   return res.meta.changes > 0;
 }
 
-/** myFIT の取り込み結果を反映する。取り込みに成功したときだけ呼ぶこと。complete が false のときは、一覧に無い課題を提出済みにしない。 */
+/**
+ * myFIT の取り込み結果を反映する。取り込みに成功したときだけ呼ぶこと。complete が false のときは、一覧に無い課題を提出済みにしない。
+ * submitted(提出済みと表示されていた項目のキー)は complete に関係なく提出済みにする。
+ */
 export async function applyMyfitSync(
   db: D1Database,
   userId: string,
   items: SyncItem[],
   now: number = Date.now(),
   complete = true,
+  submitted: string[] = [],
 ): Promise<SyncCounts> {
   const { results } = await db
     .prepare("SELECT * FROM assignments WHERE user_id = ? AND external_key IS NOT NULL")
     .bind(userId)
     .all<Row>();
-  const plan = planSync(results.map(toAssignment), items, complete);
+  const plan = planSync(results.map(toAssignment), items, complete, new Set(submitted));
 
   for (const i of plan.insert) {
     await db

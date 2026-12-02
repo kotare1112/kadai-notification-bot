@@ -4,8 +4,8 @@
 // Worker 側は JSON を受け取るだけにする。ID とパスワードはログ・エラー文に出さない。
 import puppeteer, { type Page } from "@cloudflare/puppeteer";
 import { MyfitError, type MyfitCredentials } from "./errors.ts";
-import { extractCourseList, extractCurrentCourse, extractDeadlineItems, type RawItem } from "./extract.ts";
-import { mergeItems } from "./sync.ts";
+import { extractCourseList, extractCurrentCourse, extractDeadlineItems, extractSubmittedTitles, type RawItem } from "./extract.ts";
+import { externalKey, mergeItems } from "./sync.ts";
 import type { ScrapeResult } from "../sync.ts";
 
 const TOP_URL = "https://my.fit.ac.jp/";
@@ -295,8 +295,14 @@ async function switchCourse(page: Page, name: string): Promise<void> {
   }
 }
 
+interface KindScrape {
+  items: RawItem[];
+  /** 提出済みの行のタイトル */
+  submitted: string[];
+}
+
 /** 現在の授業の一覧(課題提出 / テスト)を開いて取り出す。メニューにボタンが無ければ null(その授業には無い)。 */
-async function fetchKind(page: Page, kind: Kind, course: string): Promise<RawItem[] | null> {
+async function fetchKind(page: Page, kind: Kind, course: string): Promise<KindScrape | null> {
   const label = MENU_LABEL[kind];
   const hasButton = `Array.from(document.querySelectorAll("button span.ui-button-text")).some((s) => (s.textContent || "").replace(/[\\s　]+/g, "") === ${JSON.stringify(label)})`;
   if (!(await pollUntil(page, hasButton, 3_000))) return null;
@@ -304,16 +310,20 @@ async function fetchKind(page: Page, kind: Kind, course: string): Promise<RawIte
   const header = JSON.stringify(TABLE_HEADER[kind]);
   const shown = `Array.from(document.querySelectorAll("table thead th")).some((t) => (t.textContent || "").replace(/[\\s　]+/g, "").includes(${header}))`;
   if (!(await pollUntil(page, shown, NAV_TIMEOUT_MS))) throw new Error("list not shown");
-  return (await page.evaluate(inDoc(extractCourseList, kind, course))) as RawItem[];
+  const items = (await page.evaluate(inDoc(extractCourseList, kind, course))) as RawItem[];
+  const submitted = (await page.evaluate(inDoc(extractSubmittedTitles, kind))) as string[];
+  return { items, submitted };
 }
 
 interface CourseScrape {
   items: RawItem[];
+  submitted: string[];
   complete: boolean;
 }
 
 async function scrapeCourses(page: Page): Promise<CourseScrape> {
   const items: RawItem[] = [];
+  const submitted: string[] = [];
   let complete = true;
   let names: string[];
   try {
@@ -321,7 +331,7 @@ async function scrapeCourses(page: Page): Promise<CourseScrape> {
     names = (await page.evaluate(call(listCourses))) as string[];
   } catch (e) {
     console.log(`myfit classprofile failed: ${(e as Error)?.name ?? "Error"} ${(e as Error)?.message ?? ""}`);
-    return { items, complete: false };
+    return { items, submitted, complete: false };
   }
   console.log(`myfit courses: ${names.length}`);
 
@@ -340,8 +350,11 @@ async function scrapeCourses(page: Page): Promise<CourseScrape> {
       for (const kind of ["課題", "テスト"] as const) {
         step = kind;
         const got = await fetchKind(page, kind, name);
-        counts.push(`${kind}=${got ? got.length : "-"}`);
-        if (got) items.push(...got);
+        counts.push(`${kind}=${got ? `${got.items.length}/済${got.submitted.length}` : "-"}`);
+        if (got) {
+          items.push(...got.items);
+          submitted.push(...got.submitted.map((title) => externalKey({ kind, title })));
+        }
       }
     } catch (e) {
       complete = false;
@@ -358,7 +371,7 @@ async function scrapeCourses(page: Page): Promise<CourseScrape> {
     }
     console.log(`myfit course: ${name} ${counts.join(" ")}`);
   }
-  return { items, complete };
+  return { items, submitted, complete };
 }
 
 export async function scrapeMyfit(browserBinding: Fetcher, cred: MyfitCredentials): Promise<ScrapeResult> {
@@ -374,8 +387,8 @@ export async function scrapeMyfit(browserBinding: Fetcher, cred: MyfitCredential
       await loadAllRows(page);
       const portal = (await page.evaluate(inDoc(extractDeadlineItems))) as RawItem[];
       // 主: 各授業の「課題提出」「テスト」一覧
-      const { items, complete } = await scrapeCourses(page);
-      return { items: mergeItems(items, portal), complete };
+      const { items, submitted, complete } = await scrapeCourses(page);
+      return { items: mergeItems(items, portal), submitted, complete };
     } finally {
       // 同じ ID の同時ログインが警告されるので、成否にかかわらずログアウトする
       try {
