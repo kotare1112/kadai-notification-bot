@@ -256,6 +256,10 @@ const HOME_MARKER_WAIT_MS = 5_000;
  * 5 秒経っても目印が残っていれば(同じ画面に戻っただけ等)、ポータルトップが出ていればよしとする。
  */
 async function goHome(page: Page): Promise<void> {
+  // ログイン直後などは画面の描画が終わっておらず HOME ボタンがまだ無いことがあるので、出るまで待つ
+  if (!(await pollUntil(page, `!!document.getElementById("headerForm:logo")`, NAV_TIMEOUT_MS))) {
+    throw new MyfitError("layout_changed", "myFIT の HOME ボタンが見つかりません");
+  }
   try {
     await page.evaluate("window.__kadaiBeforeHome = true");
   } catch {
