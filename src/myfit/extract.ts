@@ -10,6 +10,8 @@ export interface RawItem {
   deadline: string;
   /** 講義名(分からなければ未設定) */
   course?: string | null;
+  /** 提出済み・回答済みか(未設定は未提出扱い) */
+  submitted?: boolean;
 }
 
 export function extractDeadlineItems(root: ParentNode): RawItem[] {
@@ -51,7 +53,8 @@ export function extractDeadlineItems(root: ParentNode): RawItem[] {
   return out;
 }
 
-// クラスプロファイルの「課題提出」「テスト」一覧(PrimeFaces の ui-datatable)から、受付中の未提出項目を取り出す純粋関数。
+// クラスプロファイルの「課題提出」「テスト」一覧(PrimeFaces の ui-datatable)から、受付中の未提出項目(submitted:false)と、提出済み(未提出が ○ でない)の項目(submitted:true)を取り出す純粋関数。
+// 未提出が ○ なのに受付中でない行は捨てる。
 // 列は見出しの文言で探す(課題とテストで列順が違う)。page.evaluate に関数ごと渡すので、外部の変数・関数を参照せず、内部にも名前付き関数を作らない。
 // fallbackCourse は「コース」セルが空のときに使う、いま開いている講義名。
 export function extractCourseList(root: ParentNode, kind: "課題" | "テスト", fallbackCourse: string | null): RawItem[] {
@@ -84,8 +87,8 @@ export function extractCourseList(root: ParentNode, kind: "課題" | "テスト"
   for (let i = 0; i < rows.length; i++) {
     const cells = rows[i].querySelectorAll("td");
     if (cells.length <= Math.max(iTitle, iEnd, iStatus, iUnsub)) continue;
-    if ((cells[iUnsub].textContent ?? "").trim() !== "○") continue;
-    if (!(cells[iStatus].textContent ?? "").includes("受付中")) continue;
+    const submitted = (cells[iUnsub].textContent ?? "").trim() !== "○";
+    if (!submitted && !(cells[iStatus].textContent ?? "").includes("受付中")) continue;
 
     const title = (cells[iTitle].textContent ?? "").replace(/[\s　]+/g, " ").trim();
     if (!title) continue;
@@ -100,38 +103,35 @@ export function extractCourseList(root: ParentNode, kind: "課題" | "テスト"
     const teacher = tm ? tm[1].replace(/[\s　]+/g, " ").trim() : "";
     const course = courseText.replace(/【[^】]*】/g, "").trim() || fallbackCourse || null;
 
-    out.push({ kind, title, teacher, deadline, course });
+    out.push({ kind, title, teacher, deadline, course, submitted });
   }
   return out;
 }
 
-// 同じ「課題提出」「テスト」一覧から、提出済み(未提出の列が ○ でない)の行のタイトルを取り出す純粋関数。
-// 一部の授業を読めなかった回でも、読めた授業の提出済みを反映するために使う。制約は extractCourseList と同じ。
-export function extractSubmittedTitles(root: ParentNode, kind: "課題" | "テスト"): string[] {
-  const out: string[] = [];
-  const ths = root.querySelectorAll("table thead th");
-  let table: Element | null = null;
-  for (let i = 0; i < ths.length && !table; i++) {
-    const t = (ths[i].textContent ?? "").replace(/[\s　]+/g, "");
-    if (t.includes("課題提出終了日時") || t.includes("テスト終了日時")) table = ths[i].closest("table");
-  }
-  if (!table) return out;
-
-  const heads = table.querySelectorAll("thead th");
-  const names: string[] = [];
-  for (let i = 0; i < heads.length; i++) names.push((heads[i].textContent ?? "").replace(/[\s　]+/g, ""));
-  const iTitle = names.indexOf(kind === "テスト" ? "テスト名" : "課題名");
-  const iUnsub = names.indexOf("未提出");
-  if (iTitle < 0 || iUnsub < 0) return out;
-
-  const container = table.closest(".ui-datatable") ?? table;
-  const rows = container.querySelectorAll("tbody tr");
+// アンケート回答の一覧(table.enqHeaderGrid の各行)から、回答状況の印(span.sign)がある行を取り出す純粋関数。
+// 未回答(signStillAns)は submitted:false、回答済(signAlreadyAns)は submitted:true。印の無い行(集計結果)と締切が読めない行は捨てる。
+// page.evaluate に関数ごと渡すので、外部の変数・関数を参照せず、内部にも名前付き関数を作らない。
+export function extractSurveyList(root: ParentNode, fallbackCourse: string | null): RawItem[] {
+  const out: RawItem[] = [];
+  const rows = root.querySelectorAll("table.enqHeaderGrid tr");
   for (let i = 0; i < rows.length; i++) {
-    const cells = rows[i].querySelectorAll("td");
-    if (cells.length <= Math.max(iTitle, iUnsub)) continue;
-    if ((cells[iUnsub].textContent ?? "").trim() === "○") continue;
-    const title = (cells[iTitle].textContent ?? "").replace(/[\s　]+/g, " ").trim();
-    if (title) out.push(title);
+    const row = rows[i];
+    const sign = row.querySelector("span.sign");
+    if (!sign) continue;
+    let submitted: boolean;
+    if (sign.classList.contains("signStillAns")) submitted = false;
+    else if (sign.classList.contains("signAlreadyAns")) submitted = true;
+    else continue;
+
+    const title = (row.querySelector("td.enqName")?.textContent ?? "").replace(/[\s　]+/g, " ").trim();
+    if (!title) continue;
+
+    const m = /(\d{4})\/(\d{1,2})\/(\d{1,2})(?:\s*[(（][^)）]*[)）])?(?:\s*(\d{1,2}):(\d{2}))?/.exec(row.querySelector("td.kigen span")?.textContent ?? "");
+    if (!m) continue;
+    let deadline = `${m[1]}/${m[2].padStart(2, "0")}/${m[3].padStart(2, "0")}`;
+    if (m[4] !== undefined) deadline += ` ${m[4].padStart(2, "0")}:${m[5]}`;
+
+    out.push({ kind: "アンケート", title, teacher: "", deadline, course: fallbackCourse, submitted });
   }
   return out;
 }

@@ -27,11 +27,10 @@ export type SyncOutcome = { ok: true; counts: SyncCounts; complete: boolean } | 
 
 /**
  * complete は、すべての授業の一覧を読めたか。false のときは「一覧から消えた」ことによる提出済みの判定をしない。
- * submitted は、読めた授業の一覧で提出済みと表示されていた項目のキー。complete に関係なく提出済みにする。
+ * 提出済みと表示されていた項目は RawItem の submitted で運び、complete に関係なく提出済みにする。
  */
 export interface ScrapeResult {
   items: RawItem[];
-  submitted?: string[];
   complete: boolean;
 }
 
@@ -53,8 +52,8 @@ export async function runSync(env: SyncEnv, scrape: Scraper, now: number): Promi
   await db.setState(env.DB, RUNNING_KEY, String(now));
 
   try {
-    const { items, submitted = [], complete } = await scrape({ id: env.MYFIT_ID, password: env.MYFIT_PASSWORD });
-    const counts = await db.applyMyfitSync(env.DB, owner, toSyncItems(items), now, complete, submitted);
+    const { items, complete } = await scrape({ id: env.MYFIT_ID, password: env.MYFIT_PASSWORD });
+    const counts = await db.applyMyfitSync(env.DB, owner, toSyncItems(items), now, complete);
     await db.setState(env.DB, LAST_RESULT_KEY, JSON.stringify({ at: now, ok: true, complete, ...counts }));
     return { ok: true, counts, complete };
   } catch (e) {

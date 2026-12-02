@@ -1,11 +1,11 @@
-// myFIT(UNIPA RX2.0)にログインし、クラスプロファイルの各授業の「課題提出」「テスト」一覧から未提出の項目を取り出す。
+// myFIT(UNIPA RX2.0)にログインし、クラスプロファイルの各授業の「課題提出」「テスト」「アンケート回答」一覧から未提出の項目を取り出す。
 // ポータルの「期限あり」は全件を網羅しないため補助として使う。
 // Browser Rendering の無料枠(1 日 10 分・アイドル 60 秒)に収めるため、DOM の解析はブラウザ内で行い、
 // Worker 側は JSON を受け取るだけにする。ID とパスワードはログ・エラー文に出さない。
 import puppeteer, { type Page } from "@cloudflare/puppeteer";
 import { MyfitError, type MyfitCredentials } from "./errors.ts";
-import { extractCourseList, extractCurrentCourse, extractDeadlineItems, extractSubmittedTitles, type RawItem } from "./extract.ts";
-import { externalKey, mergeItems } from "./sync.ts";
+import { extractCourseList, extractCurrentCourse, extractDeadlineItems, extractSurveyList, type RawItem } from "./extract.ts";
+import { mergeItems } from "./sync.ts";
 import type { ScrapeResult } from "../sync.ts";
 
 const TOP_URL = "https://my.fit.ac.jp/";
@@ -164,9 +164,9 @@ async function loadAllRows(page: Page): Promise<void> {
   }
 }
 
-type Kind = "課題" | "テスト";
-const MENU_LABEL: Record<Kind, string> = { 課題: "課題提出", テスト: "テスト" };
-const TABLE_HEADER: Record<Kind, string> = { 課題: "課題提出終了日時", テスト: "テスト終了日時" };
+type Kind = "課題" | "テスト" | "アンケート";
+const MENU_LABEL: Record<Kind, string> = { 課題: "課題提出", テスト: "テスト", アンケート: "アンケート回答" };
+const TABLE_HEADER = { 課題: "課題提出終了日時", テスト: "テスト終了日時" } as const;
 
 /** ブラウザ内で条件式を繰り返し評価し、真になるのを待つ。遷移中の例外は無視して再試行する。 */
 async function pollUntil(page: Page, expr: string, timeoutMs: number): Promise<boolean> {
@@ -246,17 +246,37 @@ function clickHome(): boolean {
   return true;
 }
 
+/** ポータルトップ(「期限あり」とクラスプロファイルのアイコン)が表示されているか。 */
+const PORTAL_READY = `!!document.querySelector(".dispTab_2") && !!document.querySelector("p.infoClassprofile")`;
+const HOME_MARKER_WAIT_MS = 5_000;
+
 /**
- * ポータルトップ(「期限あり」とクラスプロファイルのアイコン)を表示する。
- * ログイン直後に未回答の重要アンケートの一覧などが出ることがあるので、その場合は HOME で戻る。
+ * HOME を必ず押してポータルトップに戻る(重要アンケートの一覧などが挟まっても、クラスプロファイルのアイコンを確実に出すため)。
+ * クリック前に目印を立て、目印が消えた(=遷移した)うえでポータルトップが出るのを待つ。
+ * 5 秒経っても目印が残っていれば(同じ画面に戻っただけ等)、ポータルトップが出ていればよしとする。
  */
-async function ensurePortalTop(page: Page): Promise<void> {
-  const ready = `!!document.querySelector(".dispTab_2") && !!document.querySelector("p.infoClassprofile")`;
-  if (await pollUntil(page, ready, 3_000)) return;
-  if (!(await clickIn(page, call(clickHome)))) throw new MyfitError("layout_changed", "myFIT の HOME ボタンが見つかりません");
-  if (!(await pollUntil(page, ready, NAV_TIMEOUT_MS))) {
-    throw new MyfitError("layout_changed", "ポータルに入れましたが「期限あり」の一覧が見つかりません");
+async function goHome(page: Page): Promise<void> {
+  try {
+    await page.evaluate("window.__kadaiBeforeHome = true");
+  } catch {
+    // 遷移中。目印なしで続ける(5 秒後の受け入れ条件で拾う)
   }
+  if (!(await clickIn(page, call(clickHome)))) throw new MyfitError("layout_changed", "myFIT の HOME ボタンが見つかりません");
+  const start = Date.now();
+  const end = start + NAV_TIMEOUT_MS;
+  while (Date.now() < end) {
+    try {
+      const ready = (await page.evaluate(PORTAL_READY)) as boolean;
+      if (ready) {
+        const markerGone = (await page.evaluate("!window.__kadaiBeforeHome")) as boolean;
+        if (markerGone || Date.now() - start >= HOME_MARKER_WAIT_MS) return;
+      }
+    } catch {
+      // 画面遷移中(実行コンテキストが破棄された)
+    }
+    await sleep(300);
+  }
+  throw new MyfitError("layout_changed", "HOME を押してもポータルの「期限あり」の一覧が見つかりません");
 }
 
 /** ポータルトップからクラスプロファイルに入り、授業一覧が出るのを待つ。 */
@@ -295,43 +315,41 @@ async function switchCourse(page: Page, name: string): Promise<void> {
   }
 }
 
-interface KindScrape {
-  items: RawItem[];
-  /** 提出済みの行のタイトル */
-  submitted: string[];
-}
-
-/** 現在の授業の一覧(課題提出 / テスト)を開いて取り出す。メニューにボタンが無ければ null(その授業には無い)。 */
-async function fetchKind(page: Page, kind: Kind, course: string): Promise<KindScrape | null> {
+/** 現在の授業の一覧(課題提出 / テスト / アンケート回答)を開いて取り出す。メニューにボタンが無ければ null(その授業には無い)。 */
+async function fetchKind(page: Page, kind: Kind, course: string): Promise<RawItem[] | null> {
   const label = MENU_LABEL[kind];
   const hasButton = `Array.from(document.querySelectorAll("button span.ui-button-text")).some((s) => (s.textContent || "").replace(/[\\s　]+/g, "") === ${JSON.stringify(label)})`;
   if (!(await pollUntil(page, hasButton, 3_000))) return null;
   await clickIn(page, call(clickMenu, label));
+  if (kind === "アンケート") {
+    const shown =
+      `((document.querySelector("#breadCrumbArea")?.textContent || "").includes("アンケート回答一覧")) && ` +
+      `(document.querySelectorAll("td.enqName").length > 0 || (document.body?.innerText || "").includes("対象のデータが存在しません"))`;
+    if (!(await pollUntil(page, shown, NAV_TIMEOUT_MS))) throw new Error("list not shown");
+    return (await page.evaluate(inDoc(extractSurveyList, course))) as RawItem[];
+  }
   const header = JSON.stringify(TABLE_HEADER[kind]);
   const shown = `Array.from(document.querySelectorAll("table thead th")).some((t) => (t.textContent || "").replace(/[\\s　]+/g, "").includes(${header}))`;
   if (!(await pollUntil(page, shown, NAV_TIMEOUT_MS))) throw new Error("list not shown");
-  const items = (await page.evaluate(inDoc(extractCourseList, kind, course))) as RawItem[];
-  const submitted = (await page.evaluate(inDoc(extractSubmittedTitles, kind))) as string[];
-  return { items, submitted };
+  return (await page.evaluate(inDoc(extractCourseList, kind, course))) as RawItem[];
 }
 
 interface CourseScrape {
   items: RawItem[];
-  submitted: string[];
   complete: boolean;
 }
 
 async function scrapeCourses(page: Page): Promise<CourseScrape> {
   const items: RawItem[] = [];
-  const submitted: string[] = [];
   let complete = true;
   let names: string[];
   try {
+    await goHome(page);
     await enterClassProfile(page);
     names = (await page.evaluate(call(listCourses))) as string[];
   } catch (e) {
     console.log(`myfit classprofile failed: ${(e as Error)?.name ?? "Error"} ${(e as Error)?.message ?? ""}`);
-    return { items, submitted, complete: false };
+    return { items, complete: false };
   }
   console.log(`myfit courses: ${names.length}`);
 
@@ -347,14 +365,11 @@ async function scrapeCourses(page: Page): Promise<CourseScrape> {
     let step = "switch";
     try {
       await switchCourse(page, name);
-      for (const kind of ["課題", "テスト"] as const) {
+      for (const kind of ["課題", "テスト", "アンケート"] as const) {
         step = kind;
         const got = await fetchKind(page, kind, name);
-        counts.push(`${kind}=${got ? `${got.items.length}/済${got.submitted.length}` : "-"}`);
-        if (got) {
-          items.push(...got.items);
-          submitted.push(...got.submitted.map((title) => externalKey({ kind, title })));
-        }
+        counts.push(`${kind}=${got ? `${got.filter((i) => !i.submitted).length}/済${got.filter((i) => i.submitted).length}` : "-"}`);
+        if (got) items.push(...got);
       }
     } catch (e) {
       complete = false;
@@ -362,7 +377,7 @@ async function scrapeCourses(page: Page): Promise<CourseScrape> {
       // 画面が想定外の状態に残った可能性があるので、ポータル経由でクラスプロファイルに入り直す
       try {
         await page.goto(PORTAL_URL, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
-        await ensurePortalTop(page);
+        await goHome(page);
         await enterClassProfile(page);
       } catch {
         // 次の授業の switchCourse が失敗として扱う
@@ -371,7 +386,7 @@ async function scrapeCourses(page: Page): Promise<CourseScrape> {
     }
     console.log(`myfit course: ${name} ${counts.join(" ")}`);
   }
-  return { items, submitted, complete };
+  return { items, complete };
 }
 
 export async function scrapeMyfit(browserBinding: Fetcher, cred: MyfitCredentials): Promise<ScrapeResult> {
@@ -382,13 +397,13 @@ export async function scrapeMyfit(browserBinding: Fetcher, cred: MyfitCredential
     await page.evaluateOnNewDocument("globalThis.__name = globalThis.__name || ((f) => f);");
     try {
       await login(page, cred);
-      await ensurePortalTop(page);
+      await goHome(page);
       // 補助: ポータルの「期限あり」(日付のみ。全件は載らない)
       await loadAllRows(page);
       const portal = (await page.evaluate(inDoc(extractDeadlineItems))) as RawItem[];
       // 主: 各授業の「課題提出」「テスト」一覧
-      const { items, submitted, complete } = await scrapeCourses(page);
-      return { items: mergeItems(items, portal), submitted, complete };
+      const { items, complete } = await scrapeCourses(page);
+      return { items: mergeItems(items, portal), complete };
     } finally {
       // 同じ ID の同時ログインが警告されるので、成否にかかわらずログアウトする
       try {

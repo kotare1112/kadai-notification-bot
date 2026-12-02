@@ -40,7 +40,26 @@ const okRun = (complete = true) => {
   return { run, calls: () => called };
 };
 
+describe("cmd.list", () => {
+  it("提出済み(締切前)は ✅ 提出済み 付きで出し、締切を過ぎた提出済みは出さない", async () => {
+    const a = await db.add(d1, "u1", "提出済みの課題", jst(2026, 11, 20, 17), null, NOW);
+    const b = await db.add(d1, "u1", "古い提出済み", jst(2026, 11, 5, 17), null, NOW);
+    await db.markDone(d1, "u1", a);
+    await db.markDone(d1, "u1", b);
+    const text = await cmd.list(d1, "u1", NOW);
+    expect(text).toContain(`\`${a}\` ✅ 提出済み 提出済みの課題 — 11/20(金) 17:00`);
+    expect(text).not.toContain("古い提出済み");
+    expect(text).toContain("第1回課題");
+    expect(text.split("\n").find((l) => l.includes("提出済みの課題"))).not.toContain("あと");
+  });
+});
+
 describe("cmd.due", () => {
+  it("提出済みは出さない", async () => {
+    const a = await db.add(d1, "u1", "提出済みの課題", jst(2026, 11, 12, 18), null, NOW);
+    await db.markDone(d1, "u1", a);
+    expect(await cmd.due(d1, "u1", NOW)).not.toContain("提出済みの課題");
+  });
   it("自分の締切3日以内だけを通知と同じ形式で返す", async () => {
     const text = await cmd.due(d1, "u1", NOW);
     expect(text).toContain("第1回課題");

@@ -3,7 +3,7 @@ import type { RawItem } from "./extract.ts";
 
 export interface SyncItem {
   key: string;
-  /** 「課題」または「テスト」 */
+  /** 「課題」「テスト」「アンケート」のいずれか */
   kind: string;
   title: string;
   teacher: string;
@@ -12,6 +12,8 @@ export interface SyncItem {
   /** 一覧から時刻まで取れた締切か(false なら日付だけが確かな 23:59 扱い) */
   timeKnown: boolean;
   course: string | null;
+  /** 提出済み・回答済みか */
+  submitted: boolean;
 }
 
 export interface ExistingRow {
@@ -37,6 +39,7 @@ export interface SyncPlan {
 export interface SyncCounts {
   /** 今回の取り込み対象の総数 */
   total: number;
+  /** 未提出として新規に入れた件数(提出済みの新規挿入は数えない) */
   added: number;
   updated: number;
   completed: number;
@@ -47,8 +50,9 @@ const DAY = 86_400_000;
 
 const norm = (s: string) => s.normalize("NFKC").replace(/\s+/g, " ").trim();
 
-/** 「テスト」を含めばテスト、そうでなければ課題(コース課題 / コーステスト などを寄せる) */
-export function normKind(kind: string): "課題" | "テスト" {
+/** 「アンケート」を含めばアンケート、「テスト」を含めばテスト、そうでなければ課題(コース課題 / コーステスト などを寄せる) */
+export function normKind(kind: string): "課題" | "テスト" | "アンケート" {
+  if (kind.includes("アンケート")) return "アンケート";
   return kind.includes("テスト") ? "テスト" : "課題";
 }
 
@@ -77,17 +81,21 @@ export function endOfDayJst(text: string): number | null {
   return utc.getTime() - JST_OFFSET;
 }
 
-/** RawItem を SyncItem にする。日付が不正な行は捨て、同じキーは最初の 1 件だけ残す。 */
+/**
+ * RawItem を SyncItem にする。日付が不正な行は捨てる。
+ * 同じキーが複数あれば、未提出の出現が 1 つでもあれば未提出として扱い(最初の未提出の出現を採用)、なければ最初の出現を採用する。
+ */
 export function toSyncItems(raw: RawItem[]): SyncItem[] {
   const seen = new Map<string, SyncItem>();
   for (const r of raw) {
     const deadline = endOfDayJst(r.deadline);
     if (deadline === null) continue;
     const key = externalKey(r);
-    if (!seen.has(key)) {
-      const timeKnown = /\s\d{1,2}:\d{2}$/.test(r.deadline.trim());
-      seen.set(key, { key, kind: normKind(r.kind), title: r.title, teacher: r.teacher, deadline, timeKnown, course: r.course?.trim() || null });
-    }
+    const prev = seen.get(key);
+    if (prev && !prev.submitted) continue;
+    if (prev && r.submitted) continue;
+    const timeKnown = /\s\d{1,2}:\d{2}$/.test(r.deadline.trim());
+    seen.set(key, { key, kind: normKind(r.kind), title: r.title, teacher: r.teacher, deadline, timeKnown, course: r.course?.trim() || null, submitted: r.submitted === true });
   }
   return [...seen.values()];
 }
@@ -96,9 +104,10 @@ export function toSyncItems(raw: RawItem[]): SyncItem[] {
  * existing は同一ユーザーの全行(external_key が NULL の手動分は無視される)。
  * myFIT 由来の行は、旧キー(kind|title|teacher)で保存されていても kind と title から新キーを作って照合し、キーを書き換える。
  * complete が false(一部の授業を読めなかった回)のときは、一覧に無いものを提出済みにしない。
- * ただし submitted(読めた授業で提出済みと表示されていたキー)にあるものは、complete に関係なく提出済みにする。
+ * 一覧で提出済みと表示されていた項目(item.submitted)は、既存が未完了なら complete に関係なく提出済みにする。
+ * 一覧で未提出でも既存が done=1 なら何もしない(手動の /kadai done を尊重する)。
  */
-export function planSync(existing: ExistingRow[], items: SyncItem[], complete = true, submitted: ReadonlySet<string> = new Set()): SyncPlan {
+export function planSync(existing: ExistingRow[], items: SyncItem[], complete = true): SyncPlan {
   type Entry = { row: ExistingRow; key: string };
   const entries: Entry[] = [];
   for (const e of existing) {
@@ -121,6 +130,7 @@ export function planSync(existing: ExistingRow[], items: SyncItem[], complete = 
     const e = byKey.get(i.key);
     if (!e) plan.insert.push(i);
     else {
+      if (i.submitted && !e.done) plan.complete.push(e.id);
       // 時刻まで読めなかった回(日付だけ)は、同じ日付なら前回取れた時刻を保つ
       const sameDay = Math.floor((e.deadline + JST_OFFSET) / DAY) === Math.floor((i.deadline + JST_OFFSET) / DAY);
       const deadline = !i.timeKnown && sameDay ? e.deadline : i.deadline;
@@ -138,8 +148,7 @@ export function planSync(existing: ExistingRow[], items: SyncItem[], complete = 
     }
   }
   for (const [key, e] of byKey) {
-    // 同じキーが別の授業で未提出として載っていれば、提出済みにしない
-    if (e.source === "myfit" && !e.done && !scraped.has(key) && (complete || submitted.has(key))) plan.complete.push(e.id);
+    if (e.source === "myfit" && !e.done && !scraped.has(key) && complete) plan.complete.push(e.id);
   }
   if (complete) {
     // 新キーが重なった重複行は残しても通知が二重になるだけなので、未完了なら提出済みにする

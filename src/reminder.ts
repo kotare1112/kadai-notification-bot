@@ -91,10 +91,10 @@ export function formatDaysLeft(n: number): string {
   return n === 0 ? "今日まで" : `あと${n}日`;
 }
 
-/** 表示用の見出し。myFIT 由来は講義名があれば `[講義名] タイトル (テスト|課題)`、なければ `[種別] タイトル (教員)`。手動登録は `[科目] タイトル`。 */
+/** 表示用の見出し。myFIT 由来は講義名があれば `[講義名] タイトル (テスト|アンケート|課題)`、なければ `[種別] タイトル (教員)`。手動登録は `[科目] タイトル`。 */
 export function formatName(a: Assignment): string {
   if (a.source === "myfit") {
-    if (a.course) return `[${a.course}] ${a.title} (${a.kind?.includes("テスト") ? "テスト" : "課題"})`;
+    if (a.course) return `[${a.course}] ${a.title} (${a.kind?.includes("アンケート") ? "アンケート" : a.kind?.includes("テスト") ? "テスト" : "課題"})`;
     return `${a.kind ? `[${a.kind}] ` : ""}${a.title}${a.teacher ? ` (${a.teacher})` : ""}`;
   }
   return `${a.course ? `[${a.course}] ` : ""}${a.title}`;

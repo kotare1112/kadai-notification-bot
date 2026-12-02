@@ -1,13 +1,14 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import * as db from "../src/db.ts";
 import { MyfitError } from "../src/myfit/errors.ts";
-import { endOfDayJst, externalKey, mergeItems, toSyncItems } from "../src/myfit/sync.ts";
+import { endOfDayJst, externalKey, mergeItems, planSync, toSyncItems } from "../src/myfit/sync.ts";
 import { runSync, unlock, LOCK_KEY, RUNNING_KEY, RUNNING_TTL_MS } from "../src/sync.ts";
 import { fakeD1 } from "./helpers.ts";
 
 const jst = (y: number, mo: number, d: number, h = 0, mi = 0) => Date.UTC(y, mo - 1, d, h - 9, mi);
 const NOW = jst(2026, 11, 11, 6, 0);
 const raw = (title: string, deadline: string, kind = "課題", teacher = "山田 太郎") => ({ kind, title, teacher, deadline });
+const done = (title: string, deadline: string, kind = "課題") => ({ ...raw(title, deadline, kind), submitted: true });
 const ok = (items: ReturnType<typeof raw>[], complete = true) => ({ items, complete });
 
 let d1: D1Database;
@@ -33,6 +34,38 @@ describe("pure", () => {
   });
   it("toSyncItems は重複キーと不正日付を除く", () => {
     expect(toSyncItems([raw("a", "2026/11/13"), raw("a", "2026/11/14"), raw("b", "2026/13/01")])).toHaveLength(1);
+  });
+  it("externalKey はアンケートを別の種別にする", () => {
+    expect(externalKey({ kind: "アンケート", title: "a" })).toBe("アンケート|a");
+  });
+  it("toSyncItems は同じキーに未提出があれば、最初の未提出の出現を採用する", () => {
+    const [a] = toSyncItems([done("a", "2026/11/13"), raw("a", "2026/11/14"), raw("a", "2026/11/15")]);
+    expect(a).toMatchObject({ submitted: false, deadline: jst(2026, 11, 14, 23, 59) });
+    const [b] = toSyncItems([done("b", "2026/11/13"), done("b", "2026/11/14")]);
+    expect(b).toMatchObject({ submitted: true, deadline: jst(2026, 11, 13, 23, 59) });
+  });
+});
+
+describe("planSync と提出済みの項目", () => {
+  const row = (o: object) => ({ id: 1, external_key: "課題|a", deadline: jst(2026, 11, 13, 23, 59), done: 0, source: "myfit", kind: "課題", title: "a", teacher: "山田 太郎", ...o });
+
+  it("提出済みの新規は done=1 で入れ、added には数えない", async () => {
+    const plan = planSync([], toSyncItems([done("a", "2026/11/13"), raw("b", "2026/11/20")]));
+    expect(plan.insert.map((i) => [i.title, i.submitted])).toEqual([["a", true], ["b", false]]);
+    const r = await db.applyMyfitSync(d1, "1", toSyncItems([done("a", "2026/11/13"), raw("b", "2026/11/20")]), NOW);
+    expect(r).toEqual({ total: 2, added: 1, updated: 0, completed: 0 });
+    const { results } = await d1.prepare("SELECT title, done FROM assignments ORDER BY id").all();
+    expect(results).toEqual([{ title: "a", done: 1 }, { title: "b", done: 0 }]);
+  });
+
+  it("既存の未完了が提出済みと表示されたら、complete=false でも complete に入れる", () => {
+    const plan = planSync([row({})], toSyncItems([done("a", "2026/11/13")]), false);
+    expect(plan.complete).toEqual([1]);
+  });
+
+  it("未提出の項目でも、既存が done=1(手動の完了)なら何もしない", () => {
+    const plan = planSync([row({ done: 1 })], toSyncItems([raw("a", "2026/11/13")]));
+    expect(plan).toEqual({ insert: [], update: [], complete: [] });
   });
 });
 
@@ -157,11 +190,11 @@ describe("complete=false(一部の授業を読めなかった回)", () => {
     expect(r2).toEqual({ total: 1, added: 1, updated: 0, completed: 0 });
   });
 
-  it("提出済みと表示されていた項目は提出済みにする(同じキーが未提出で載っていれば除く)", async () => {
+  it("提出済みと表示されていた項目は提出済みにする(同じキーが未提出で載っていれば未提出のまま)", async () => {
     await db.applyMyfitSync(d1, "1", toSyncItems([raw("a", "2026/11/13"), raw("b", "2026/11/20"), raw("c", "2026/11/21")]), NOW);
-    const keys = toSyncItems([raw("a", "2026/11/13"), raw("b", "2026/11/20")]).map((i) => i.key);
-    const r = await db.applyMyfitSync(d1, "1", toSyncItems([raw("a", "2026/11/13")]), NOW, false, keys);
-    expect(r).toEqual({ total: 1, added: 0, updated: 0, completed: 1 });
+    const items = toSyncItems([raw("a", "2026/11/13"), done("b", "2026/11/20"), done("a", "2026/11/13")]);
+    const r = await db.applyMyfitSync(d1, "1", items, NOW, false);
+    expect(r).toEqual({ total: 2, added: 0, updated: 0, completed: 1 });
     expect((await db.listPending(d1, "1")).map((a) => a.title).sort()).toEqual(["a", "c"]);
   });
 });

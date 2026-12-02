@@ -17,10 +17,11 @@ export async function add(d1: D1Database, userId: string, o: Options, now: numbe
 }
 
 export async function list(d1: D1Database, userId: string, now: number): Promise<string> {
-  const items = await db.listPending(d1, userId);
+  const items = await db.listForDisplay(d1, userId, now);
   if (items.length === 0) return "未完了の課題はありません 🎉";
   return items
     .map((a) => {
+      if (a.done) return `\`${a.id}\` ✅ 提出済み ${formatName(a)} — ${formatDeadline(a.deadline)}`;
       const n = daysLeft(a.deadline, now);
       const remain = a.deadline < now ? "期限切れ" : n > 0 ? `あと${n}日` : "今日まで";
       return `\`${a.id}\` ${formatName(a)} — ${formatDeadline(a.deadline)} (${remain})`;

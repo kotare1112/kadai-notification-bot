@@ -49,6 +49,15 @@ export async function listPending(db: D1Database, userId?: string): Promise<Assi
   return results.map(toAssignment).sort((a, b) => a.deadline - b.deadline || a.id - b.id);
 }
 
+/** list 用: 未完了の全件と、提出済みで締切が now 以降のものを締切昇順で返す。 */
+export async function listForDisplay(db: D1Database, userId: string, now: number): Promise<Assignment[]> {
+  const { results } = await db
+    .prepare("SELECT * FROM assignments WHERE user_id = ? AND (done = 0 OR deadline >= ?)")
+    .bind(userId, toIsoJst(now))
+    .all<Row>();
+  return results.map(toAssignment).sort((a, b) => a.deadline - b.deadline || a.id - b.id);
+}
+
 export async function markDone(db: D1Database, userId: string, id: number): Promise<boolean> {
   const res = await db.prepare("UPDATE assignments SET done = 1 WHERE id = ? AND user_id = ?").bind(id, userId).run();
   return res.meta.changes > 0;
@@ -61,7 +70,7 @@ export async function remove(db: D1Database, userId: string, id: number): Promis
 
 /**
  * myFIT の取り込み結果を反映する。取り込みに成功したときだけ呼ぶこと。complete が false のときは、一覧に無い課題を提出済みにしない。
- * submitted(提出済みと表示されていた項目のキー)は complete に関係なく提出済みにする。
+ * 一覧で提出済みと表示されていた項目(item.submitted)は complete に関係なく提出済みにする。
  */
 export async function applyMyfitSync(
   db: D1Database,
@@ -69,20 +78,19 @@ export async function applyMyfitSync(
   items: SyncItem[],
   now: number = Date.now(),
   complete = true,
-  submitted: string[] = [],
 ): Promise<SyncCounts> {
   const { results } = await db
     .prepare("SELECT * FROM assignments WHERE user_id = ? AND external_key IS NOT NULL")
     .bind(userId)
     .all<Row>();
-  const plan = planSync(results.map(toAssignment), items, complete, new Set(submitted));
+  const plan = planSync(results.map(toAssignment), items, complete);
 
   for (const i of plan.insert) {
     await db
       .prepare(
-        "INSERT INTO assignments (user_id, title, course, deadline, created_at, source, external_key, kind, teacher) VALUES (?, ?, ?, ?, ?, 'myfit', ?, ?, ?)",
+        "INSERT INTO assignments (user_id, title, course, deadline, created_at, source, external_key, kind, teacher, done) VALUES (?, ?, ?, ?, ?, 'myfit', ?, ?, ?, ?)",
       )
-      .bind(userId, i.title, i.course, toIsoJst(i.deadline), toIsoJst(now), i.key, i.kind, i.teacher)
+      .bind(userId, i.title, i.course, toIsoJst(i.deadline), toIsoJst(now), i.key, i.kind, i.teacher, i.submitted ? 1 : 0)
       .run();
   }
   for (const u of plan.update) {
@@ -94,7 +102,7 @@ export async function applyMyfitSync(
   for (const id of plan.complete) {
     await db.prepare("UPDATE assignments SET done = 1 WHERE id = ?").bind(id).run();
   }
-  return { total: items.length, added: plan.insert.length, updated: plan.update.length, completed: plan.complete.length };
+  return { total: items.length, added: plan.insert.filter((i) => !i.submitted).length, updated: plan.update.length, completed: plan.complete.length };
 }
 
 export async function getState(db: D1Database, key: string): Promise<string | null> {

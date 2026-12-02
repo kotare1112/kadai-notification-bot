@@ -52,10 +52,11 @@ it("myFIT 由来は [種別] タイトル (教員) で表示、手動は従来�
   expect(formatName(a(NOW, 0, "t", "数学"))).toBe("[数学] t");
 });
 
-it("myFIT 由来で講義名があれば [講義名] タイトル (テスト|課題)", () => {
+it("myFIT 由来で講義名があれば [講義名] タイトル (テスト|アンケート|課題)", () => {
   const base = { ...a(NOW, 0, "第6回", "架空学入門"), source: "myfit", teacher: "鈴木 一郎" };
   expect(formatName({ ...base, kind: "コーステスト" })).toBe("[架空学入門] 第6回 (テスト)");
   expect(formatName({ ...base, kind: "コース課題" })).toBe("[架空学入門] 第6回 (課題)");
+  expect(formatName({ ...base, kind: "アンケート" })).toBe("[架空学入門] 第6回 (アンケート)");
 });
 
 describe("parseDeadline", () => {
