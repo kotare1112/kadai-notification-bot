@@ -238,6 +238,27 @@ function clickMenu(label: string): boolean {
 const call = (fn: Function, ...args: unknown[]) => `(${fn.toString()})(${args.map((a) => JSON.stringify(a)).join(",")})`;
 const inDoc = (fn: Function, ...args: unknown[]) => `(${fn.toString()})(document${args.map((a) => "," + JSON.stringify(a)).join("")})`;
 
+/** ヘッダー左上の HOME アイコン(onclick で隠しボタン headerForm:logo を押す)を押す。 */
+function clickHome(): boolean {
+  const b = document.getElementById("headerForm:logo");
+  if (!b) return false;
+  b.click();
+  return true;
+}
+
+/**
+ * ポータルトップ(「期限あり」とクラスプロファイルのアイコン)を表示する。
+ * ログイン直後に未回答の重要アンケートの一覧などが出ることがあるので、その場合は HOME で戻る。
+ */
+async function ensurePortalTop(page: Page): Promise<void> {
+  const ready = `!!document.querySelector(".dispTab_2") && !!document.querySelector("p.infoClassprofile")`;
+  if (await pollUntil(page, ready, 3_000)) return;
+  if (!(await clickIn(page, call(clickHome)))) throw new MyfitError("layout_changed", "myFIT の HOME ボタンが見つかりません");
+  if (!(await pollUntil(page, ready, NAV_TIMEOUT_MS))) {
+    throw new MyfitError("layout_changed", "ポータルに入れましたが「期限あり」の一覧が見つかりません");
+  }
+}
+
 /** ポータルトップからクラスプロファイルに入り、授業一覧が出るのを待つ。 */
 async function enterClassProfile(page: Page): Promise<void> {
   if (!(await clickIn(page, call(clickClassProfile)))) throw new Error("classprofile link not found");
@@ -328,6 +349,7 @@ async function scrapeCourses(page: Page): Promise<CourseScrape> {
       // 画面が想定外の状態に残った可能性があるので、ポータル経由でクラスプロファイルに入り直す
       try {
         await page.goto(PORTAL_URL, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+        await ensurePortalTop(page);
         await enterClassProfile(page);
       } catch {
         // 次の授業の switchCourse が失敗として扱う
@@ -347,11 +369,7 @@ export async function scrapeMyfit(browserBinding: Fetcher, cred: MyfitCredential
     await page.evaluateOnNewDocument("globalThis.__name = globalThis.__name || ((f) => f);");
     try {
       await login(page, cred);
-      try {
-        await page.waitForSelector(".dispTab_2", { timeout: 20_000 });
-      } catch {
-        throw new MyfitError("layout_changed", "ポータルに入れましたが「期限あり」の一覧が見つかりません");
-      }
+      await ensurePortalTop(page);
       // 補助: ポータルの「期限あり」(日付のみ。全件は載らない)
       await loadAllRows(page);
       const portal = (await page.evaluate(inDoc(extractDeadlineItems))) as RawItem[];
